@@ -240,3 +240,213 @@ class PrecheckResponse(BaseModel):
     completed_calls: list[CompletedCall]
     issues: Issues
     stuck_ranks: list[StuckRank]
+
+
+# ---------------------------------------------------------------- 暂停协调
+
+class PauseRankTrace(RankTrace):
+    """暂停协调中单个 rank 的调用清单与进度。"""
+
+    issued: int = Field(
+        ge=0,
+        description="已发起的调用数（含未完成的）；这些调用都必须收尾，不得超过清单长度",
+    )
+    max_total: int = Field(
+        ge=0,
+        description="本次允许完成的调用总数上限：停稳位置（已完成调用总数）不得越过它",
+    )
+
+    @model_validator(mode="after")
+    def _check_issued(self) -> "PauseRankTrace":
+        if self.issued > len(self.calls):
+            raise ValueError(
+                f"issued={self.issued} 超过清单长度 {len(self.calls)}"
+            )
+        return self
+
+
+# ---- /docs 中可直接选用的暂停申请样例 ----
+
+PAUSE_CROSS_GROUP = {
+    "groups": [
+        {"group_id": "G1", "ranks": [0, 1]},
+        {"group_id": "G2", "ranks": [1, 2]},
+    ],
+    "ranks": [
+        {"rank": 0, "issued": 1, "max_total": 8, "calls": [
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 1024},
+        ]},
+        {"rank": 1, "issued": 0, "max_total": 8, "calls": [
+            {"group_id": "G2", "op": "broadcast", "dtype": "float32", "numel": 512, "src": 1},
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 1024},
+        ]},
+        {"rank": 2, "issued": 0, "max_total": 8, "calls": [
+            {"group_id": "G2", "op": "broadcast", "dtype": "float32", "numel": 512, "src": 1},
+        ]},
+    ],
+}
+
+PAUSE_LIMIT_EXCEEDED = {
+    "groups": [
+        {"group_id": "G1", "ranks": [0, 1]},
+        {"group_id": "G2", "ranks": [1, 2]},
+    ],
+    "ranks": [
+        {"rank": 0, "issued": 1, "max_total": 8, "calls": [
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 1024},
+        ]},
+        {"rank": 1, "issued": 0, "max_total": 8, "calls": [
+            {"group_id": "G2", "op": "broadcast", "dtype": "float32", "numel": 512, "src": 1},
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 1024},
+        ]},
+        {"rank": 2, "issued": 0, "max_total": 0, "calls": [
+            {"group_id": "G2", "op": "broadcast", "dtype": "float32", "numel": 512, "src": 1},
+        ]},
+    ],
+}
+
+PAUSE_DEADLOCK = {
+    "groups": [
+        {"group_id": "G1", "ranks": [0, 1]},
+        {"group_id": "G2", "ranks": [0, 1]},
+    ],
+    "ranks": [
+        {"rank": 0, "issued": 1, "max_total": 4, "calls": [
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8},
+            {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 8},
+        ]},
+        {"rank": 1, "issued": 1, "max_total": 4, "calls": [
+            {"group_id": "G2", "op": "all_reduce", "dtype": "float32", "numel": 8},
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 8},
+        ]},
+    ],
+}
+
+PAUSE_PARAM_MISMATCH = {
+    "groups": [{"group_id": "G1", "ranks": [0, 1]}],
+    "ranks": [
+        {"rank": 0, "issued": 1, "max_total": 4, "calls": [
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 1024},
+        ]},
+        {"rank": 1, "issued": 1, "max_total": 4, "calls": [
+            {"group_id": "G1", "op": "all_reduce", "dtype": "float32", "numel": 2048},
+        ]},
+    ],
+}
+
+
+class PauseRequest(BaseModel):
+    """暂停申请：/precheck 的调用清单 + 各 rank 已发起数与本次总数上限。"""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"summary": "跨组推进：rank0 的 G1 在途，连带 G2 先收尾", "value": PAUSE_CROSS_GROUP},
+                {"summary": "上限受阻：rank2 不允许再执行，整批不给目标", "value": PAUSE_LIMIT_EXCEEDED},
+                {"summary": "跨组互等：在途调用构成等待环，无法收尾", "value": PAUSE_DEADLOCK},
+                {"summary": "参数不符：在途会合 numel 不一致，无法收尾", "value": PAUSE_PARAM_MISMATCH},
+            ]
+        }
+    )
+
+    groups: list[ProcessGroup] = Field(min_length=1, description="进程组及成员")
+    ranks: list[PauseRankTrace] = Field(
+        default_factory=list,
+        description="各 rank 的调用清单 + issued/max_total；未提交的组成员按空清单、"
+                    "issued=0、max_total=0 处理",
+    )
+
+
+class PauseTarget(BaseModel):
+    """一个 rank 的暂停目标。"""
+
+    rank: int
+    issued: int = Field(description="申请时填报的已发起调用数")
+    target: int = Field(description="最少须完成的调用总数：停在清单下标 target 之前，不得越过")
+    additional: int = Field(description="在已发起之外还须发起并完成的调用数（target - issued）")
+    max_total: int = Field(description="本次允许完成的调用总数上限")
+
+
+class PauseBlocker(BaseModel):
+    """一个导致整批不给暂停目标的阻碍。"""
+
+    reason: Literal["missing_member_call", "limit_exceeded", "param_mismatch", "deadlock_cycle"]
+    ranks: list[int] = Field(description="受阻/阻碍的 rank")
+    group_id: Optional[str] = Field(
+        default=None, description="阻碍所在的组；等待环跨组时为空，见 detail.cycle"
+    )
+    group_call_index: Optional[int] = Field(
+        default=None, description="组内第几次调用（从 0 计）"
+    )
+    positions: dict[str, int] = Field(
+        default_factory=dict, description="相关 rank 的清单调用位置（key 为 rank 的字符串形式）"
+    )
+    detail: dict[str, Any] = Field(
+        default_factory=dict,
+        description="补充信息：漏调的来源调用 / 上限与所需总数 / 不一致字段 / 完整等待环",
+    )
+
+
+class PauseResponse(BaseModel):
+    ok: bool = Field(description="给出了暂停目标（批次建立）时为 true")
+    batch_id: Optional[int] = Field(description="进行中的批次号；整批被拒时为 null")
+    status: Literal["awaiting_reports", "rejected"]
+    targets: list[PauseTarget] = Field(description="各 rank 的暂停目标；被拒时为空")
+    blockers: list[PauseBlocker] = Field(description="整批被拒时的阻碍清单")
+    execution_plan: list[CompletedCall] = Field(
+        description="停稳前须完成的会合（按轮模拟，含连带跨组调用）"
+    )
+    summary: dict[str, int]
+
+
+class ReportRequest(BaseModel):
+    """rank 凭批次号报告停稳位置。"""
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"summary": "rank 0 停在目标位置 1", "value": {"batch_id": 1, "rank": 0, "position": 1}},
+            ]
+        }
+    )
+
+    batch_id: int = Field(description="暂停申请返回的批次号")
+    rank: int = Field(description="报告自己的 rank")
+    position: int = Field(ge=0, description="已完成的调用总数（停稳位置），须恰好等于目标")
+
+
+class Invalidation(BaseModel):
+    """作废原因：某 rank 越过了自己的目标。"""
+
+    rank: int
+    position: int = Field(description="该 rank 报告的位置")
+    target: int = Field(description="该 rank 的目标位置")
+
+
+class ReportResponse(BaseModel):
+    batch_id: int
+    accepted: bool = Field(description="报告被接受（恰好停在目标）时为 true")
+    status: Literal["awaiting_reports", "ready", "invalidated"]
+    checkpoint_ready: bool = Field(
+        description="同批每个 rank 都恰好停在各自目标时为 true，此时才可写检查点"
+    )
+    reports: dict[str, int] = Field(description="已收到的报告：rank -> 位置")
+    pending_ranks: list[int] = Field(description="尚未报告的 rank")
+    invalidated_by: Optional[Invalidation] = Field(description="批次作废原因")
+
+
+class BatchView(BaseModel):
+    """一个批次的完整状态。"""
+
+    batch_id: int
+    status: Literal["awaiting_reports", "ready", "invalidated"]
+    targets: list[PauseTarget]
+    reports: dict[str, int]
+    pending_ranks: list[int]
+    checkpoint_ready: bool
+    invalidated_by: Optional[Invalidation]
+
+
+class PauseStatusResponse(BaseModel):
+    active: bool = Field(description="是否有进行中的批次")
+    batch: Optional[BatchView] = Field(description="进行中的批次；没有则回最近一个批次")

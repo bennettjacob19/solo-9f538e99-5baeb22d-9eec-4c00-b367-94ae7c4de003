@@ -6,7 +6,7 @@ set -euo pipefail
 BASE="${1:-http://localhost:8000}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-for f in "$HERE"/*.json; do
+for f in "$HERE"/[0-9]*.json; do
   echo "=== $(basename "$f") ==="
   curl -sS -X POST "$BASE/precheck" \
     -H 'Content-Type: application/json' \
